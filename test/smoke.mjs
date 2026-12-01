@@ -1465,6 +1465,23 @@ const rulesCheck = async () => {
     assert.match(second, /别用 print 调试/, "去重时也要带正文摘要，否则模型手里没有可执行内容");
     // 指令要求开头写一行自检，便于验证模型是否真的照做
     assert.match(second, /✔ 自检/, "指令要要求输出可验证的自检行");
+    // 隔轮加差异：每轮一字不差会被模型当环境说明略过
+    assert.match(second, /【本轮必须】/, "偶数轮要带强调词，制造差异");
+    assert.doesNotMatch(first, /【本轮必须】/, "奇数轮不加");
+  });
+
+  await checkAsync("R3d 注入写调试日志（证明消息真的进了这一轮上下文）", async () => {
+    seedRules({ "session-r3d": [rule("x", "调试日志测试", ["every-message"])] });
+    const ctx = makeCtx(Config(baseConfig));
+    await textAt(ctx, "session-r3d", 1);
+    const debugFile = path.join(TEST_HOME, "vibe-bridge", "inject-debug.jsonl");
+    assert.ok(existsSync(debugFile), "应生成 inject-debug.jsonl");
+    const last = readFileSync(debugFile, "utf8").trim().split("\n").at(-1);
+    const record = JSON.parse(last);
+    assert.equal(record.sessionId, "session-r3d");
+    assert.equal(record.turn, 1);
+    assert.equal(record.rules.includes("nudge"), true);
+    assert.ok(record.after > record.before, "注入后消息条数应增加");
   });
 
   await checkAsync("R4 规则全部 enabled:false → 零注入（没有全局兜底）", async () => {
