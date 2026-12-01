@@ -987,6 +987,24 @@ const deliveryCheck = async () => {
   });
 
   // ---- 输出契约：真实 harness 会拿 output.schema 校验每个成功返回值 ----
+  await checkAsync("R3h query_session(save_context) 落盘全文、只回摘要 + 路径", async () => {
+    // 抄自 vibe-agent-bridge 的 query_vaw_session：大内容写文件，调用方拿 summary + context_file。
+    writeSessionFixture("child-save-ctx", [
+      { type: "session", version: 4, id: "child-save-ctx", createdAt: T0, cwd: "D:/ds_work", isSeeded: false },
+      { type: "session/title", data: { title: "落盘测试子会话" } },
+      { type: "user/message", data: { content: "第一轮问题" } },
+      { type: "assistant/message", data: { content: "第一轮回答" } },
+    ]);
+    const ctx = makeCtx(inboxConfig, { agentsStatus: "inactive" });
+    const tool = ctx.tools.get("query_session");
+    const value = await tool.execute({ session_id: "child-save-ctx", tail: 1, save_context: true });
+    assert.ok(value.contextFile.length > 0, "save_context:true 要返回路径");
+    assert.ok(existsSync(value.contextFile), "文件必须真的写出来");
+    assert.equal(readFileSync(value.contextFile, "utf8"), value.report, "文件内容就是报告全文");
+    const plain = await tool.execute({ session_id: "child-save-ctx", tail: 1 });
+    assert.equal(plain.contextFile, "", "默认不落盘");
+  });
+
   await checkAsync("输出契约：query_session / get_session_inbox / list_sessions / post_to_session 都过 schema", async () => {
     const queryValue = await inboxCtx.tools
       .get("query_session")
