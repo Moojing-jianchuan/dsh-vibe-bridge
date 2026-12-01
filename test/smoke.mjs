@@ -1484,6 +1484,38 @@ const rulesCheck = async () => {
     assert.ok(record.after > record.before, "注入后消息条数应增加");
   });
 
+  await checkAsync("R3e 注入外面包 <system-reminder>（方括号大写 SYSTEM 只是字面文字，没有权重）", async () => {
+    seedRules({ "session-r3e": [rule("x", "系统级标签测试", ["every-message"])] });
+    const ctx = makeCtx(Config(baseConfig));
+    const text = await textAt(ctx, "session-r3e", 1);
+    assert.match(text, /<system-reminder>/, "要包 system-reminder，模型才按系统级提示处理");
+    assert.match(text, /<\/system-reminder>/);
+    // 内层标记保留，便于日志/测试按名字定位
+    assert.match(text, /\[SYSTEM REMINDER:nudge\]/);
+  });
+
+  await checkAsync("R3f 第 1 步之外每步补一条短提醒（可关）", async () => {
+    seedRules({ "session-r3f": [rule("x", "每步提醒测试", ["every-message"])] });
+    const ctx = makeCtx(Config(baseConfig));
+    const preStep = ctx.preStep[0];
+    const atStep2 = await preStep(
+      { agent: { id: "session-r3f", session: { id: "session-r3f" } }, turn: 3, step: 2, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    const text2 = atStep2.messages.map((message) => message.content.map((part) => part.text).join("")).join("");
+    assert.match(text2, /【第 2 步】/, "第 2 步要有短提醒");
+    assert.equal(text2.includes("每步提醒测试"), false, "短提醒不重复全文");
+
+    // 关掉之后第 2 步不再注入
+    seedRules({ "session-r3g": [rule("x", "关掉每步", ["every-message"])] });
+    const offCtx = makeCtx(Config({ ...baseConfig, nudgeEveryStep: false }));
+    const offStep2 = await offCtx.preStep[0](
+      { agent: { id: "session-r3g", session: { id: "session-r3g" } }, turn: 3, step: 2, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    assert.equal((offStep2.messages ?? []).length, 0, "nudgeEveryStep:false 时第 2 步零注入");
+  });
+
   await checkAsync("R4 规则全部 enabled:false → 零注入（没有全局兜底）", async () => {
     seedRules({ "session-r4": [rule("z", "停用的规则", ["every-message"], { enabled: false })] });
     const ctx = makeCtx(Config(baseConfig));
