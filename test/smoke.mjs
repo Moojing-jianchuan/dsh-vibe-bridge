@@ -275,7 +275,7 @@ const run = async () => {
   assert.equal(postedResult.messageId, "inbox-message-0001");
   const posted = messages.filter((entry) => entry.content[0].text.startsWith("[来自会话"));
   assert.equal(posted.length, 1, "应只有一条带来源标注的投递");
-  assert.match(posted[0].content[0].text, /^\[来自会话 session-parent 的消息\]\n补一条边界用例$/);
+  assert.match(posted[0].content[0].text, /^\[来自会话 session-parent(｜[^\]]*)? · \d\d:\d\d\]\n补一条边界用例$/);
   results.push("PASS  post_to_session 投递成功且带来源标注");
 
   // stop_current：先中断再投递（vibe 的 stop_target）；非直接子会话要拒绝
@@ -859,7 +859,7 @@ const deliveryCheck = async () => {
     const { request } = controllerCalls[0];
     assert.equal(request.sessionId, "other-parent-child");
     assert.equal(request.mode, "queue");
-    assert.match(request.content[0].text, /^\[来自会话 session-parent 的消息\]\n两个会话别改同一个仓库$/);
+    assert.match(request.content[0].text, /^\[来自会话 session-parent(｜[^\]]*)? · \d\d:\d\d\]\n两个会话别改同一个仓库$/);
   });
 
   await checkAsync("R3 默认路径仍走 subagent（via:'subagent'，保留 agent-message 来源）", async () => {
@@ -922,7 +922,7 @@ const deliveryCheck = async () => {
     assert.equal(sentCount(), sentBefore + 1, "应走 subagents.sendMessage");
     assert.equal(controllerCount(), controllerBefore, "不该碰 controller");
     assert.equal(matrixCtx.messages.at(-1).target, CHILD_A);
-    assert.match(matrixCtx.messages.at(-1).content[0].text, new RegExp(`^\\[来自会话 ${TOP_A} 的消息\\]\\n继续干活$`));
+    assert.match(matrixCtx.messages.at(-1).content[0].text, new RegExp(`^\\[来自会话 ${TOP_A}(｜[^\\]]*)? · \\d\\d:\\d\\d\\]\\n继续干活$`));
   });
 
   await checkAsync("R3 矩阵② 父→别人的子会话：明确拒绝，且不碰 sendMessage / controller", async () => {
@@ -961,7 +961,7 @@ const deliveryCheck = async () => {
     const { request } = matrixCalls.at(-1);
     assert.equal(request.sessionId, TOP_B);
     assert.equal(request.mode, "queue");
-    assert.match(request.content[0].text, new RegExp(`^\\[来自会话 ${TOP_A} 的消息\\]\\n两个会话别改同一个仓库$`));
+    assert.match(request.content[0].text, new RegExp(`^\\[来自会话 ${TOP_A}(｜[^\\]]*)? · \\d\\d:\\d\\d\\]\\n两个会话别改同一个仓库$`));
   });
 
   await checkAsync("R3 矩阵⑤ 子→自己的父会话：回报通道仍可用（sendMessage）", async () => {
