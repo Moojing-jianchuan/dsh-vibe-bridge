@@ -1455,6 +1455,18 @@ const rulesCheck = async () => {
     assert.doesNotMatch(withoutDirective, /→ 本轮回复前/);
   });
 
+  await checkAsync("R3c 去重轮次也要带规则摘要（只发“内容同上一轮”等于没给内容）", async () => {
+    seedRules({ "session-r3c": [rule("x", "别用 print 调试，改用结构化日志", ["every-message"])] });
+    const ctx = makeCtx(Config(baseConfig));
+    const first = await textAt(ctx, "session-r3c", 1);
+    assert.match(first, /别用 print 调试/, "第 1 轮是全文");
+    const second = await textAt(ctx, "session-r3c", 2);
+    assert.match(second, /自检一遍/, "第 2 轮走去重分支");
+    assert.match(second, /别用 print 调试/, "去重时也要带正文摘要，否则模型手里没有可执行内容");
+    // 指令要求开头写一行自检，便于验证模型是否真的照做
+    assert.match(second, /✔ 自检/, "指令要要求输出可验证的自检行");
+  });
+
   await checkAsync("R4 规则全部 enabled:false → 零注入（没有全局兜底）", async () => {
     seedRules({ "session-r4": [rule("z", "停用的规则", ["every-message"], { enabled: false })] });
     const ctx = makeCtx(Config(baseConfig));
