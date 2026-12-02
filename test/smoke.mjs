@@ -54,6 +54,7 @@ function makeCtx(
   { agentsStatus = "running", children = [], postFailure = {}, sessionController = undefined } = {},
 ) {
   const preStep = [];
+  const turnStopping = [];
   const tools = new Map();
   const activations = [];
   const messages = [];
@@ -64,6 +65,8 @@ function makeCtx(
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     on(event, handler) {
       if (event === "agent/pre-step") preStep.push(handler);
+      // v0.16：完成回报改由宿主事件驱动，测试要能主动触发它。
+      if (event === "agent/turn-stopping") turnStopping.push(handler);
     },
     effect(fn) {
       const dispose = fn();
@@ -90,6 +93,8 @@ function makeCtx(
         return "inbox-message-0001";
       },
       async listChildren(parentId) {
+        // 用例可以显式喂子会话列表（例如测 spawn 的"浅会话"防滥用）
+        if (Array.isArray(children) && children.length > 0) return children;
         return [
           { kind: "child", mode: "continuable", id: "child-session-0001", label: "reviewer" },
           { kind: "child", mode: "one-shot", id: "child-session-0002", label: "scout" },
@@ -122,7 +127,7 @@ function makeCtx(
     },
   };
   apply(ctx, config);
-  return { ctx, preStep, tools, activations, messages, interrupted, woke, agentsStatus, commands };
+  return { ctx, preStep, turnStopping, tools, activations, messages, interrupted, woke, agentsStatus, commands };
 }
 
 /** 模拟一次 pre-step：返回合并后的 decision。 */
@@ -268,6 +273,37 @@ const run = async () => {
   assert.ok(announced.content[0].text.length < 120, "自我介绍应保持短文案");
   results.push("PASS  spawn_session 告诉子会话自己的 session id");
 
+  // 防"建一堆浅会话烧 token"：已有 5 个且都很浅时拒绝，allow_shallow 显式放行。
+  {
+    const guardChildren = Array.from({ length: 5 }, (_, index) => ({
+      kind: "child",
+      mode: "continuable",
+      id: `child-guard-000${index}`,
+      label: `g${index}`,
+    }));
+    const guardCtx = makeCtx(Config({ enabled: true, provider: "spawn", rules: [], persistWakeState: false }), {
+      children: guardChildren,
+    });
+    let refused = "";
+    try {
+      await guardCtx.tools.get("spawn_session").execute({ prompt: "再来一个", label: "丙" }, { agent: { id: "session-parent" } });
+    } catch (error) {
+      refused = String(error.message);
+    }
+    check("spawn 防滥用：浅子会话太多时拒绝并列出候选", () => {
+      assert.match(refused, /平均轮数/);
+      assert.match(refused, /child-guard-0000/, "拒绝时要把现有子会话列出来，方便复用");
+    });
+    const bypass = await guardCtx.tools
+      .get("spawn_session")
+      .execute({ prompt: "并行探索", label: "丙", allow_shallow: true }, { agent: { id: "session-parent" } });
+    check("spawn 防滥用：allow_shallow 显式放行", () => {
+      assert.ok(bypass.sessionId.startsWith("child-session-"), `应真的创建，实际 ${bypass.sessionId}`);
+    });
+    console.log(results.filter((line) => line.includes("spawn 防滥用")).join("\n"));
+  }
+
+
   const postedResult = await tools.get("post_to_session").execute(
     { session_id: "child-session-0001", message: "补一条边界用例" },
     { agent: { id: "session-parent" }, signal: undefined },
@@ -298,8 +334,13 @@ const run = async () => {
   results.push("PASS  post_to_session(stop_current) 先中断再投递，且只对直接子会话");
 
   const listed = await tools.get("list_sessions").execute({}, { agent: { id: "session-parent" }, signal: undefined });
-  assert.deepEqual(listed, [{ id: "child-session-0001", label: "reviewer", status: "running", role: "child" }]);
-  results.push("PASS  list_sessions 只列 continuable 并带状态/角色");
+  // v0.16 起每行还带「最后活动 + 卡住标记」，核心字段不变。
+  assert.deepEqual(
+    listed.map(({ id, label, status, role }) => ({ id, label, status, role })),
+    [{ id: "child-session-0001", label: "reviewer", status: "running", role: "child" }],
+  );
+  assert.equal(listed.every((row) => ["none", "suspect", "high"].includes(row.stuck)), true, "每行都要带 stuck 标记");
+  results.push("PASS  list_sessions 只列 continuable 并带状态/角色/卡住标记");
 
   // 子会话视角：把自己的父会话也列出来（nanny-info 那种上下都能看到）
   const childView = await tools.get("list_sessions").execute(
@@ -401,6 +442,62 @@ const wakeCheck = async () => {
     assert.match(text, /乙/);
   });
   console.log(results.filter((line) => line.includes("批量合并")).join("\n"));
+
+  // 事件驱动：宿主在子会话收尾时发 agent/turn-stopping，不必等父会话轮询。
+  await (async () => {
+    const eventConfig = Config({
+      enabled: true,
+      provider: "spawn",
+      rules: [],
+      wakePollMs: 0,
+      wakeDebounceMs: 10,
+      wakeParentOnChildFinish: true,
+      persistWakeState: false,
+    });
+    const eventCtx = makeCtx(eventConfig, { agentsStatus: { "session-parent": "inactive" } });
+    const eventParent = { id: "session-parent", session: { header: { origin: "parent" } } };
+    await eventCtx.tools.get("spawn_session").execute({ prompt: "跑个任务", label: "甲" }, { agent: eventParent });
+    // 宿主发来"子会话这一轮收尾"的事件
+    for (const handler of eventCtx.turnStopping) {
+      await handler({
+        agent: { id: "child-session-0001", session: { header: { parentSession: "session-parent", title: "甲" } } },
+        turn: 3,
+        signal: { aborted: false },
+      });
+    }
+    // 父会话下一轮排水，应看到这条回报
+    const eventDecision = await eventCtx.preStep[0](
+      { agent: eventParent, turn: 2, step: 1, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    const injected = eventDecision.messages
+      .filter((message) => message.source?.kind === name)
+      .map((message) => message.content.map((part) => part.text).join(""))
+      .join("\n");
+    check("事件驱动：子会话 turn-stopping 后父会话下一轮收到回报", () => {
+      assert.match(injected, /甲/, `回报里应提到子会话“甲”，实际: ${injected.slice(0, 200)}`);
+    });
+    // 同一轮重复事件不重复回报
+    for (const handler of eventCtx.turnStopping) {
+      await handler({
+        agent: { id: "child-session-0001", session: { header: { parentSession: "session-parent", title: "甲" } } },
+        turn: 3,
+        signal: { aborted: false },
+      });
+    }
+    const second = await eventCtx.preStep[0](
+      { agent: eventParent, turn: 3, step: 1, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    check("事件驱动：同一轮重复事件不二次回报", () => {
+      const again = second.messages
+        .filter((message) => message.source?.kind === name)
+        .map((message) => message.content.map((part) => part.text).join(""))
+        .join("\n");
+      assert.equal(again.includes("child-session-0001"), false, `不该再回报：${again.slice(0, 160)}`);
+    });
+    console.log(results.filter((line) => line.includes("事件驱动")).join("\n"));
+  })();
 
   // 只有“父会话指派过的运行”才回报：你自己在子会话里聊天不会打扰父会话。
   const manualStatuses = { "session-parent": "inactive", "child-session-0001": "running" };
@@ -821,7 +918,10 @@ const deliveryCheck = async () => {
 
   await checkAsync("R4 scope 默认值仍是 children（向后兼容）", async () => {
     const legacyRows = await workspaceCtx.tools.get("list_sessions").execute({}, { agent: { id: PARENT_SESSION } });
-    assert.deepEqual(legacyRows, [{ id: "child-session-0001", label: "reviewer", status: "inactive", role: "child" }]);
+    assert.deepEqual(
+      legacyRows.map(({ id, label, status, role }) => ({ id, label, status, role })),
+      [{ id: "child-session-0001", label: "reviewer", status: "inactive", role: "child" }],
+    );
   });
 
   // ---- R3：跨父投递 ----
