@@ -431,7 +431,7 @@ const wakeCheck = async () => {
     persistWakeState: false,
   });
   const batchCtx = makeCtx(batchConfig, { agentsStatus: batchStatuses });
-  await batchCtx.tools.get("spawn_session").execute({ prompt: "甲任务", label: "甲" }, { agent: { id: "session-parent" } });
+  await batchCtx.tools.get("spawn_session").execute({ prompt: "甲任务（通知④）", label: "甲" }, { agent: { id: "session-parent" } });
   await batchCtx.tools.get("spawn_session").execute({ prompt: "乙任务", label: "乙" }, { agent: { id: "session-parent" } });
   await new Promise((resolve) => setTimeout(resolve, 300));
   check("批量合并：两个子会话只唤醒一次，正文含两条", () => {
@@ -1196,7 +1196,7 @@ const notifyCheck = async () => {
   // ③ spawn 派单的回报保持原措辞（回归）
   const spawnStatuses = { [PARENT_SESSION]: "inactive" };
   const spawnCtx = makeWakeCtx(spawnStatuses);
-  await spawnCtx.tools.get("spawn_session").execute({ prompt: "跑个真任务", label: "派单" }, { agent: { id: PARENT_SESSION } });
+  await spawnCtx.tools.get("spawn_session").execute({ prompt: "跑个真任务（通知③）", label: "派单" }, { agent: { id: PARENT_SESSION } });
   await sleep(400);
   await checkAsync("通知③ spawn 派单的回报不含“订阅回执”（措辞回归）", () => {
     assert.equal(spawnCtx.woke.length, 1);
@@ -1620,8 +1620,9 @@ const rulesCheck = async () => {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(dbFile);
     db.prepare(
-      `INSERT INTO pending_notices (parent_id, child_id, label, status, reason, child_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run("session-restart", "child-restart-1", "重启前跑完的活", "done", "spawn", 7, new Date().toISOString());
+      `INSERT INTO pending_notices (parent_id, child_id, child_turn, label, status, reason, attempts, source, created_at)
+       VALUES (?, ?, ?, ?, 'pending', 'spawn', 0, 'scan', ?)`,
+    ).run("session-restart", "child-restart-1", 7, "重启前跑完的活", Date.now());
     db.close();
     // 新 ctx 相当于进程重启后重新加载插件：内存队列是空的，只能靠库。
     const restarted = makeCtx(Config(baseConfig));
@@ -1857,6 +1858,210 @@ const rulesCheck = async () => {
 };
 
 
+
+// ---------------------------------------------------------------------------
+// S：SQLite schema v2（迁移 / 唯一约束 / claim / 退避 / 清理 / 幂等 / 降采样 / meta）
+// ---------------------------------------------------------------------------
+const sqliteCheck = async () => {
+  const firstNew = results.length;
+  const dbDir = path.join(TEST_HOME, "vibe-bridge");
+  const dbFile = path.join(dbDir, "vibe-bridge.db");
+  const dbm = await import("../lib/db.mjs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8"));
+
+  const freshStore = () => {
+    mkdirSync(dbDir, { recursive: true });
+    return dbm.openStore(dbFile, { pluginVersion: pkg.version });
+  };
+
+  await checkAsync("S1 迁移：schema v1（TEXT 时间戳）→ v2，行数不变、时间列变 INTEGER", async () => {
+    const migrateFile = path.join(dbDir, "migrate-v1.db");
+    try {
+      readFileSync(migrateFile);
+      rmSync(migrateFile, { force: true });
+    } catch {
+      /* 不存在更好 */
+    }
+    const legacy = new DatabaseSync(migrateFile);
+    legacy.exec("PRAGMA application_id = 0x56425247");
+    legacy.exec("PRAGMA user_version = 1");
+    legacy.exec(`CREATE TABLE injections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, session_id TEXT NOT NULL, turn INTEGER NOT NULL,
+      step INTEGER NOT NULL, before_count INTEGER NOT NULL, after_count INTEGER NOT NULL, chars INTEGER NOT NULL,
+      rule_names TEXT NOT NULL, kind TEXT NOT NULL) STRICT`);
+    legacy.exec(`CREATE TABLE pending_notices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, label TEXT,
+      status TEXT NOT NULL, reason TEXT, child_turn INTEGER, created_at TEXT NOT NULL, delivered_at TEXT) STRICT`);
+    legacy.exec(`CREATE TABLE spawn_index (
+      key TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at TEXT NOT NULL, last_seen TEXT NOT NULL) STRICT`);
+    const iso = new Date("2026-01-02T03:04:05.000Z").toISOString();
+    legacy.prepare("INSERT INTO injections (at, session_id, turn, step, before_count, after_count, chars, rule_names, kind) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(iso, "old-session", 3, 1, 2, 3, 99, '["nudge"]', "rules");
+    legacy.prepare("INSERT INTO pending_notices (parent_id, child_id, label, status, reason, child_turn, created_at) VALUES (?,?,?,?,?,?,?)")
+      .run("old-parent", "old-child", "旧通知", "done", "spawn", 4, iso);
+    legacy.prepare("INSERT INTO spawn_index (key, session_id, created_at, last_seen) VALUES (?,?,?,?)").run("k1", "old-child", iso, iso);
+    legacy.close();
+
+    const migrated = dbm.openStore(migrateFile, { pluginVersion: pkg.version });
+    assert.equal(migrated.enabled, true, migrated.reason);
+    assert.deepEqual(migrated.migrated, { injections: 1, notices: 1, spawns: 1 });
+    const atType = migrated.db.prepare("PRAGMA table_info(injections)").all().find((col) => col.name === "at").type;
+    assert.equal(String(atType).toUpperCase(), "INTEGER", "at 应变成 INTEGER");
+    const row = migrated.db.prepare("SELECT at FROM injections").get();
+    assert.equal(typeof row.at, "number", "at 应是毫秒整数");
+    assert.equal(row.at, Date.parse(iso));
+    assert.equal(migrated.db.prepare("SELECT COUNT(*) AS n FROM injections").get().n, 1, "行数不变");
+    assert.equal(migrated.db.prepare("SELECT COUNT(*) AS n FROM pending_notices").get().n, 1);
+    assert.equal(migrated.db.prepare("SELECT status FROM pending_notices").get().status, "pending", "未投递的旧行迁成 pending");
+    assert.equal(dbm.readMeta(migrated, "schema_version"), "2");
+    migrated.db.close();
+  });
+
+  await checkAsync("S2 唯一约束：同一 (parent, child, turn) 重复入队只留一行", () => {
+    const store = freshStore();
+    const notice = { parentId: "p-uq", childId: "c-uq", turn: 5, label: "x" };
+    assert.equal(dbm.enqueueNotice(store, notice), true, "第一次应插入");
+    assert.equal(dbm.enqueueNotice(store, notice), false, "第二次应被唯一约束挡掉");
+    const count = store.db.prepare("SELECT COUNT(*) AS n FROM pending_notices WHERE parent_id = 'p-uq'").get().n;
+    assert.equal(count, 1);
+    store.db.close();
+  });
+
+  await checkAsync("S3 claim 抢占：并发两个 drain 只拿到一条", () => {
+    const store = freshStore();
+    dbm.enqueueNotice(store, { parentId: "p-claim", childId: "c-1", turn: 1 });
+    dbm.enqueueNotice(store, { parentId: "p-claim", childId: "c-2", turn: 2 });
+    const first = dbm.claimNotice(store, "p-claim");
+    const second = dbm.claimNotice(store, "p-claim");
+    assert.ok(first !== undefined && second !== undefined, "两个 claim 各拿一条");
+    assert.notEqual(first.id, second.id, "不能拿到同一条");
+    const third = dbm.claimNotice(store, "p-claim");
+    assert.equal(third, undefined, "没有 pending 了就别再拿");
+    const inflight = store.db.prepare("SELECT COUNT(*) AS n FROM pending_notices WHERE parent_id = 'p-claim' AND status = 'inflight'").get().n;
+    assert.equal(inflight, 2);
+    store.db.close();
+  });
+
+  await checkAsync("S4 退避：失败推后 next_retry_at、attempts+1，5 次后不再重试", () => {
+    const store = freshStore();
+    dbm.enqueueNotice(store, { parentId: "p-retry", childId: "c-r", turn: 1 });
+    const t0 = Date.now();
+    let row = dbm.claimNotice(store, "p-retry", t0);
+    assert.equal(row.attempts, 1);
+    dbm.markNoticeFailed(store, row.id, "boom", row.attempts);
+    let after = store.db.prepare("SELECT * FROM pending_notices WHERE id = ?").get(row.id);
+    assert.equal(after.status, "pending");
+    assert.ok(after.next_retry_at >= t0 + 60_000 - 1000, "第一次失败退避 1 分钟");
+    // 退避期内拿不到
+    assert.equal(dbm.claimNotice(store, "p-retry", t0 + 1000), undefined, "退避期内不该被 claim");
+    for (let attempt = 2; attempt <= 5; attempt += 1) {
+      row = dbm.claimNotice(store, "p-retry", t0 + attempt * 3_600_000);
+      assert.ok(row !== undefined, `第 ${attempt} 次应能重新 claim`);
+      dbm.markNoticeFailed(store, row.id, "boom", row.attempts);
+    }
+    after = store.db.prepare("SELECT * FROM pending_notices WHERE id = ?").get(row.id);
+    assert.equal(after.status, "failed", "第 5 次失败后永久 failed");
+    assert.equal(dbm.claimNotice(store, "p-retry", t0 + 10 * 3_600_000), undefined, "failed 不再重试");
+    store.db.close();
+  });
+
+  await checkAsync("S5 清理：3500 行 → 每会话 ≤2000，且分批（batches > 1）", async () => {
+    const store = freshStore();
+    const insert = store.db.prepare(
+      `INSERT INTO injections (at, session_id, turn, step, before_count, after_count, chars, rule_names, kind, plugin_version)
+       VALUES (?, 'cap-session', 1, 1, 0, 1, 10, '[]', 'rules', 'test')`,
+    );
+    const now = Date.now();
+    for (let index = 0; index < 3500; index += 1) insert.run(now - index * 1000);
+    const stats = await dbm.purgeInjections(store, { now, perSessionCap: 2000, batchSize: 1000, sleep: () => Promise.resolve() });
+    assert.ok(stats.byCap >= 1500, `应删掉至少 1500 行，实际 ${stats.byCap}`);
+    assert.ok(stats.batches > 1, `应分批执行，实际批次数 ${stats.batches}`);
+    const left = store.db.prepare("SELECT COUNT(*) AS n FROM injections WHERE session_id = 'cap-session'").get().n;
+    assert.ok(left <= 2000, `每会话最多 2000，实际 ${left}`);
+    store.db.close();
+  });
+
+  await checkAsync("S6 spawn 幂等：同 prompt 复用（reused:true、不再 startActivation），时间戳不同也命中", async () => {
+    const spawned = [];
+    const idleAgents = { get: () => ({ status: "running" }) };
+    const ctx2 = {
+      logger: { info() {}, warn() {} },
+      effect: (fn) => fn(),
+      on: () => () => {},
+      tools: new Map(),
+      agents: idleAgents,
+      subagents: {
+        listChildren: async () => [],
+        sendMessage: async () => "ok",
+        startActivation: async () => {
+          spawned.push(Date.now());
+          return { childId: `child-idem-${spawned.length}`, result: new Promise(() => {}) };
+        },
+      },
+      commands: { register: () => () => {} },
+    };
+    ctx2.tools.register = (definition) => {
+      ctx2.tools.set(definition.name, definition);
+      return () => {};
+    };
+    apply(
+      ctx2,
+      Config({ enabled: true, provider: "spawn", persistWakeState: false, rules: [], dbPath: dbFile, maxShallowChildren: 0 }),
+    );
+    const spawn = ctx2.tools.get("spawn_session");
+    const first = await spawn.execute({ prompt: "同一个任务 2026-01-01T00:00:00Z", label: "甲" }, { agent: { id: "parent-idem" } });
+    const second = await spawn.execute({ prompt: "同一个任务 2026-02-02T11:22:33Z", label: "乙" }, { agent: { id: "parent-idem" } });
+    assert.equal(spawned.length, 1, "第二次不该真的创建会话");
+    assert.equal(second.reused, true);
+    assert.equal(second.sessionId, first.sessionId);
+    assert.equal(first.reused, false);
+  });
+
+  await checkAsync("S7 降采样：dbFullAudit=false 时 10 次第 2 步只写约 1/N", () => {
+    const store = freshStore();
+    const before = store.db.prepare("SELECT COUNT(*) AS n FROM injections").get().n;
+    for (let index = 1; index <= 10; index += 1) {
+      dbm.recordInjection(
+        store,
+        { sessionId: "sample-session", turn: 1, step: 2, before: 0, after: 1, chars: 5, rules: [], kind: "step" },
+        path.join(TEST_HOME, "vibe-bridge", "sample.jsonl"),
+        { fullAudit: false, sampleRate: 10 },
+      );
+    }
+    const afterCount = store.db.prepare("SELECT COUNT(*) AS n FROM injections WHERE session_id = 'sample-session'").get().n;
+    assert.equal(afterCount, 1, `10 次第 2 步应只写 1 条（实际 ${afterCount}）`);
+    assert.ok(afterCount < 10 && afterCount >= 1, "降采样生效");
+    // fullAudit 时全写
+    for (let index = 1; index <= 3; index += 1) {
+      dbm.recordInjection(
+        store,
+        { sessionId: "full-session", turn: 1, step: 2, before: 0, after: 1, chars: 5, rules: [], kind: "step" },
+        path.join(TEST_HOME, "vibe-bridge", "full.jsonl"),
+        { fullAudit: true },
+      );
+    }
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM injections WHERE session_id = 'full-session'").get().n, 3);
+    store.db.close();
+    assert.ok(before >= 0);
+  });
+
+  await checkAsync("S8 meta：schema_version=2、plugin_version 等于包版本", () => {
+    const store = freshStore();
+    assert.equal(dbm.readMeta(store, "schema_version"), "2");
+    assert.equal(dbm.readMeta(store, "plugin_version"), pkg.version);
+    store.db.close();
+  });
+
+  await checkAsync("S9 库打不开时降级：注入照常，不抛错", () => {
+    const bad = dbm.openStore(path.join(TEST_HOME, "not-a-dir", "\u0000bad.db"), { pluginVersion: pkg.version });
+    assert.equal(bad.enabled, false, "坏路径应降级");
+    assert.ok(typeof bad.reason === "string" && bad.reason.length > 0, "应给出原因");
+  });
+
+  console.log(results.slice(firstNew).join("\n"));
+};
+
 run()
   .then(wakeCheck)
   .then(deliveryCheck)
@@ -1866,6 +2071,7 @@ run()
   .then(nudgeTextCheck)
   .then(defectCheck)
   .then(rulesCheck)
+  .then(sqliteCheck)
   .then(() => {
     const failed = results.filter((line) => line.startsWith("FAIL"));
     console.log("");
