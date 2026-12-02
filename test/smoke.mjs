@@ -1588,18 +1588,62 @@ const rulesCheck = async () => {
     assert.doesNotMatch(first, /【本轮必须】/, "奇数轮不加");
   });
 
-  await checkAsync("R3d 注入写调试日志（证明消息真的进了这一轮上下文）", async () => {
+  await checkAsync("R3d 注入写入 SQLite（证明消息真的进了这一轮上下文）", async () => {
     seedRules({ "session-r3d": [rule("x", "调试日志测试", ["every-message"])] });
     const ctx = makeCtx(Config(baseConfig));
     await textAt(ctx, "session-r3d", 1);
+    const dbFile = path.join(TEST_HOME, "vibe-bridge", "vibe-bridge.db");
+    assert.ok(existsSync(dbFile), "应在 DSH_HOME 下建库（测试不碰真机路径）");
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbFile);
+    const row = db.prepare("SELECT session_id, turn, step, rule_names, after_count, before_count FROM injections ORDER BY id DESC LIMIT 1").get();
+    db.close();
+    assert.equal(row.session_id, "session-r3d");
+    assert.equal(row.turn, 1);
+    assert.equal(row.step, 1);
+    assert.match(row.rule_names, /nudge/);
+    assert.ok(row.after_count > row.before_count, "注入后消息条数应增加");
+  });
+
+  await checkAsync("R3d2 dbEnabled:false → 退回 JSONL（库坏掉也不能丢审计）", async () => {
+    seedRules({ "session-r3d2": [rule("x", "回退测试", ["every-message"])] });
+    const ctx = makeCtx(Config({ ...baseConfig, dbEnabled: false }));
+    await textAt(ctx, "session-r3d2", 1);
     const debugFile = path.join(TEST_HOME, "vibe-bridge", "inject-debug.jsonl");
-    assert.ok(existsSync(debugFile), "应生成 inject-debug.jsonl");
-    const last = readFileSync(debugFile, "utf8").trim().split("\n").at(-1);
-    const record = JSON.parse(last);
-    assert.equal(record.sessionId, "session-r3d");
-    assert.equal(record.turn, 1);
-    assert.equal(record.rules.includes("nudge"), true);
-    assert.ok(record.after > record.before, "注入后消息条数应增加");
+    assert.ok(existsSync(debugFile), "关掉库时应写 JSONL");
+    const last = JSON.parse(readFileSync(debugFile, "utf8").trim().split("\n").at(-1));
+    assert.equal(last.session_id, "session-r3d2");
+  });
+
+  await checkAsync("R3d3 重启补偿：库里未投递的通知，新进程启动后仍能补投", async () => {
+    const dbFile = path.join(TEST_HOME, "vibe-bridge", "vibe-bridge.db");
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbFile);
+    db.prepare(
+      `INSERT INTO pending_notices (parent_id, child_id, label, status, reason, child_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run("session-restart", "child-restart-1", "重启前跑完的活", "done", "spawn", 7, new Date().toISOString());
+    db.close();
+    // 新 ctx 相当于进程重启后重新加载插件：内存队列是空的，只能靠库。
+    const restarted = makeCtx(Config(baseConfig));
+    const decision = await restarted.preStep[0](
+      { agent: { id: "session-restart", session: { header: { origin: "parent" } } }, turn: 9, step: 1, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    const injected = decision.messages
+      .filter((message) => message.source?.kind === name)
+      .map((message) => message.content.map((part) => part.text).join(""))
+      .join("\n");
+    assert.match(injected, /child-restart-1|重启前跑完的活/, `应从库里补投，实际: ${injected.slice(0, 200)}`);
+    // 补投后要标记已投递，第二轮不能再重复
+    const again = await restarted.preStep[0](
+      { agent: { id: "session-restart", session: { header: { origin: "parent" } } }, turn: 10, step: 1, signal: { aborted: false } },
+      async () => ({ kind: "continue", messages: [] }),
+    );
+    const againText = again.messages
+      .filter((message) => message.source?.kind === name)
+      .map((message) => message.content.map((part) => part.text).join(""))
+      .join("\n");
+    assert.equal(againText.includes("child-restart-1"), false, "同一条通知只补投一次");
   });
 
   await checkAsync("R3e 注入外面包 <system-reminder>（方括号大写 SYSTEM 只是字面文字，没有权重）", async () => {
